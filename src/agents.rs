@@ -43,18 +43,34 @@ pub fn scan() -> Vec<Agent> {
     let procs = process::scan();
     let home = home();
 
-    let codex_pids: Vec<u32> = procs
+    let open_pids: Vec<u32> = procs
         .iter()
-        .filter(|p| matches!(p.kind, Kind::Codex | Kind::Pi))
+        .filter(|p| matches!(p.kind, Kind::Antigravity | Kind::Codex | Kind::Pi))
         .map(|p| p.proc.pid)
         .collect();
-    let open = process::open_files(&codex_pids);
+    let open = process::open_files(&open_pids);
     let mut claimed: HashSet<PathBuf> = open
         .values()
         .flatten()
         .filter(|f| is_jsonl(f))
         .cloned()
         .collect();
+
+    let agy_dir = home.join(".gemini").join("antigravity-cli");
+    let agy_conv_ids: HashMap<u32, String> = procs
+        .iter()
+        .filter(|p| p.kind == Kind::Antigravity)
+        .filter_map(|p| {
+            let files = open.get(&p.proc.pid).map(Vec::as_slice).unwrap_or_default();
+            antigravity_conversation_id(files, &agy_dir).map(|id| (p.proc.pid, id))
+        })
+        .collect();
+    let agy_summaries = if agy_conv_ids.is_empty() {
+        None
+    } else {
+        let ids: Vec<&str> = agy_conv_ids.values().map(String::as_str).collect();
+        antigravity_summaries(&agy_dir, &ids)
+    };
 
     let opencode_procs: Vec<&AgentProc> =
         procs.iter().filter(|p| p.kind == Kind::OpenCode).collect();
@@ -86,6 +102,12 @@ pub fn scan() -> Vec<Agent> {
             };
             let files = open.get(&p.proc.pid).map(Vec::as_slice).unwrap_or_default();
             match p.kind {
+                Kind::Antigravity => antigravity(
+                    &mut agent,
+                    agy_conv_ids.get(&p.proc.pid).map(String::as_str),
+                    agy_summaries.as_ref(),
+                    &agy_dir,
+                ),
                 Kind::Claude => claude(&mut agent, &home),
                 Kind::Codex => codex(&mut agent, p, files, &home, &mut claimed),
                 Kind::OpenCode => opencode(&mut agent, opencode_assigned.as_ref()),
@@ -110,6 +132,178 @@ fn env_dir(var: &str, default: impl FnOnce() -> PathBuf) -> PathBuf {
     std::env::var_os(var)
         .map(PathBuf::from)
         .unwrap_or_else(default)
+}
+
+fn sqlite_json(db: &Path, query: &str) -> Option<Vec<Value>> {
+    if !db.exists() {
+        return None;
+    }
+    let out = Command::new("sqlite3")
+        .args(["-readonly", "-json", "-cmd", ".timeout 250"])
+        .arg(db)
+        .arg(query)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    if out.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Some(Vec::new());
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn is_session_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+struct AntigravitySummary {
+    title: Option<String>,
+    status: Status,
+    modified: Option<SystemTime>,
+    user_input: Option<SystemTime>,
+}
+
+fn antigravity_conversation_id(open: &[PathBuf], dir: &Path) -> Option<String> {
+    let presence = dir.join("presence");
+    if let Some(id) = open.iter().find_map(|f| {
+        if !f.starts_with(&presence) || f.extension().is_none_or(|e| e != "lock") {
+            return None;
+        }
+        let id = f.file_stem()?.to_str()?;
+        is_session_id(id).then(|| id.to_owned())
+    }) {
+        return Some(id);
+    }
+
+    let convs = dir.join("conversations");
+    open.iter()
+        .filter(|f| f.starts_with(&convs) && f.extension().is_some_and(|e| e == "db"))
+        .filter_map(|f| {
+            let id = f.file_stem()?.to_str()?;
+            if !is_session_id(id) {
+                return None;
+            }
+            let wal = convs.join(format!("{id}.db-wal"));
+            let ts = mtime(&wal).or_else(|| mtime(f)).unwrap_or(UNIX_EPOCH);
+            Some((ts, id.to_owned()))
+        })
+        .max_by_key(|(ts, _)| *ts)
+        .map(|(_, id)| id)
+}
+
+fn antigravity_summaries(dir: &Path, ids: &[&str]) -> Option<HashMap<String, AntigravitySummary>> {
+    let list = ids
+        .iter()
+        .filter(|id| is_session_id(id))
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if list.is_empty() {
+        return Some(HashMap::new());
+    }
+    let query = format!(
+        "SELECT conversation_id, title, status, last_modified_time, last_user_input_time \
+         FROM conversation_summaries \
+         WHERE conversation_id IN ({list})"
+    );
+    let rows = sqlite_json(&dir.join("conversation_summaries.db"), &query)?;
+    let map = rows
+        .iter()
+        .filter_map(|row| {
+            let id = row["conversation_id"].as_str()?.to_owned();
+            Some((id, antigravity_summary(row)))
+        })
+        .collect();
+    Some(map)
+}
+
+fn antigravity_summary(row: &Value) -> AntigravitySummary {
+    let title = row["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let status = row["status"]
+        .as_str()
+        .map(antigravity_run_status)
+        .unwrap_or(Status::Unknown);
+    let modified = row["last_modified_time"].as_str().and_then(parse_rfc3339);
+    let user_input = row["last_user_input_time"].as_str().and_then(parse_rfc3339);
+    AntigravitySummary {
+        title,
+        status,
+        modified,
+        user_input,
+    }
+}
+
+fn antigravity_run_status(s: &str) -> Status {
+    if s.ends_with("_RUNNING") || s.ends_with("_CANCELING") || s.ends_with("_CANCELLING") {
+        Status::Working
+    } else if s.ends_with("_WAITING_FOR_USER") || s.ends_with("_WAITING") {
+        Status::Blocked
+    } else if s.ends_with("_IDLE") {
+        Status::Idle
+    } else {
+        Status::Unknown
+    }
+}
+
+fn antigravity_waiting(dir: &Path, id: &str) -> bool {
+    let db = dir.join("conversations").join(format!("{id}.db"));
+    sqlite_json(&db, "SELECT 1 FROM steps WHERE status = 9 LIMIT 1")
+        .is_some_and(|rows| !rows.is_empty())
+}
+
+fn antigravity_step_status(dir: &Path, id: &str) -> Option<Status> {
+    let db = dir.join("conversations").join(format!("{id}.db"));
+    let rows = sqlite_json(
+        &db,
+        "SELECT status FROM steps WHERE status IN (1, 2, 9) ORDER BY idx DESC LIMIT 1",
+    )?;
+    Some(match rows.first().and_then(|r| r["status"].as_u64()) {
+        Some(9) => Status::Blocked,
+        Some(1 | 2) => Status::Working,
+        _ => Status::Idle,
+    })
+}
+
+fn antigravity(
+    agent: &mut Agent,
+    conv_id: Option<&str>,
+    summaries: Option<&HashMap<String, AntigravitySummary>>,
+    dir: &Path,
+) {
+    let Some(id) = conv_id else {
+        agent.status = Status::Idle;
+        return;
+    };
+    let Some(summaries) = summaries else {
+        if let Some(status) = antigravity_step_status(dir, id) {
+            agent.status = status;
+        }
+        return;
+    };
+    let Some(summary) = summaries.get(id) else {
+        agent.status = antigravity_step_status(dir, id).unwrap_or(Status::Idle);
+        return;
+    };
+    agent.title = summary.title.clone();
+    agent.status = if summary.status == Status::Working && antigravity_waiting(dir, id) {
+        Status::Blocked
+    } else {
+        summary.status
+    };
+    let since = match agent.status {
+        Status::Working => summary.user_input.or(summary.modified),
+        Status::Blocked | Status::Idle => summary.modified.or(summary.user_input),
+        Status::Unknown => None,
+    };
+    if let Some(ts) = since {
+        agent.since = ts;
+    }
 }
 
 fn claude(agent: &mut Agent, home: &Path) {
@@ -331,19 +525,7 @@ fn opencode_sessions(
          WHERE s.parent_id IS NULL AND (s.time_updated >= {floor} OR s.id IN ({pinned})) \
          ORDER BY s.time_updated DESC"
     );
-    let out = Command::new("sqlite3")
-        .args(["-readonly", "-json", "-cmd", ".timeout 250"])
-        .arg(&db)
-        .arg(query)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    if out.stdout.iter().all(u8::is_ascii_whitespace) {
-        return Some(Vec::new());
-    }
-    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).ok()?;
+    let rows = sqlite_json(&db, &query)?;
     Some(rows.iter().filter_map(opencode_session).collect())
 }
 
@@ -676,8 +858,8 @@ fn tail_json(path: &Path) -> Vec<Value> {
 }
 
 fn parse_rfc3339(s: &str) -> Option<SystemTime> {
-    let s = s.strip_suffix('Z')?;
-    let (date, time) = s.split_once('T')?;
+    let (date, rest) = s.split_once(['T', ' '])?;
+    let (time, offset) = parse_tz(rest)?;
     let mut d = date.split('-').map(|x| x.parse::<i64>());
     let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
     let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
@@ -692,8 +874,29 @@ fn parse_rfc3339(s: &str) -> Option<SystemTime> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
 
-    let secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
+    let secs = days * 86_400 + hh * 3600 + mm * 60 + ss - offset;
     Some(UNIX_EPOCH + Duration::new(u64::try_from(secs).ok()?, nanos))
+}
+
+fn parse_tz(s: &str) -> Option<(&str, i64)> {
+    if let Some(t) = s.strip_suffix('Z') {
+        return Some((t, 0));
+    }
+    if !s.is_ascii() || s.len() < 6 {
+        return None;
+    }
+    let (t, tz) = s.split_at(s.len() - 6);
+    let (sign, rest) = match tz.as_bytes()[0] {
+        b'+' => (1i64, &tz[1..]),
+        b'-' => (-1i64, &tz[1..]),
+        _ => return None,
+    };
+    let (hh, mm) = rest.split_once(':')?;
+    let (hh, mm) = (hh.parse::<i64>().ok()?, mm.parse::<i64>().ok()?);
+    if !(0..24).contains(&hh) || !(0..60).contains(&mm) {
+        return None;
+    }
+    Some((t, sign * (hh * 3600 + mm * 60)))
 }
 
 #[cfg(test)]
@@ -705,8 +908,64 @@ mod tests {
         let t = parse_rfc3339("2026-10-13T05:03:19.834Z").unwrap();
         let ms = t.duration_since(UNIX_EPOCH).unwrap().as_millis();
         assert_eq!(ms, 1_791_867_799_834);
+        assert_eq!(parse_rfc3339("2026-10-13 05:03:19.834000+00:00"), Some(t));
+        assert_eq!(parse_rfc3339("2026-10-12 21:03:19.834-08:00"), Some(t));
+        assert!(parse_rfc3339("0001-01-01 00:00:00+00:00").is_none());
         assert!(parse_rfc3339("1970-01-01T00:00:00Z").is_some());
         assert!(parse_rfc3339("garbage").is_none());
+    }
+
+    #[test]
+    fn reads_antigravity_summaries() {
+        assert_eq!(antigravity_run_status("RUN_STATE_RUNNING"), Status::Working);
+        assert_eq!(
+            antigravity_run_status("RUN_STATE_CANCELING"),
+            Status::Working
+        );
+        assert_eq!(antigravity_run_status("RUN_STATE_IDLE"), Status::Idle);
+        assert_eq!(
+            antigravity_run_status("RUN_STATE_WAITING_FOR_USER"),
+            Status::Blocked
+        );
+        assert_eq!(antigravity_run_status("OTHER"), Status::Unknown);
+
+        let row = serde_json::json!({
+            "conversation_id": "abc-123",
+            "title": "Fix login flow",
+            "status": "RUN_STATE_RUNNING",
+            "last_modified_time": "2026-10-13 05:03:25.000000+00:00",
+            "last_user_input_time": "2026-10-13 05:03:19.834000+00:00",
+        });
+        let summary = antigravity_summary(&row);
+        assert_eq!(summary.title.as_deref(), Some("Fix login flow"));
+        assert_eq!(summary.status, Status::Working);
+        assert!(summary.modified > summary.user_input);
+
+        let empty = antigravity_summary(&serde_json::json!({
+            "conversation_id": "abc-123",
+            "title": "",
+            "status": "RUN_STATE_IDLE",
+            "last_modified_time": "0001-01-01 00:00:00+00:00",
+            "last_user_input_time": "0001-01-01 00:00:00+00:00",
+        }));
+        assert_eq!(empty.title, None);
+        assert_eq!(empty.status, Status::Idle);
+        assert_eq!(empty.modified, None);
+        assert_eq!(empty.user_input, None);
+    }
+
+    #[test]
+    fn picks_antigravity_presence_lock_over_older_db() {
+        let dir = Path::new("/home/me/.gemini/antigravity-cli");
+        let files = vec![
+            dir.join("conversations/old-conv.db"),
+            dir.join("conversations/new-conv.db"),
+            dir.join("presence/new-conv.lock"),
+        ];
+        assert_eq!(
+            antigravity_conversation_id(&files, dir).as_deref(),
+            Some("new-conv")
+        );
     }
 
     #[test]

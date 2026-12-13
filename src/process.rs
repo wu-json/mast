@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
+    Antigravity,
     Claude,
     Codex,
     OpenCode,
@@ -14,6 +15,7 @@ pub enum Kind {
 impl Kind {
     pub fn label(self) -> &'static str {
         match self {
+            Kind::Antigravity => "agy",
             Kind::Claude => "claude",
             Kind::Codex => "codex",
             Kind::OpenCode => "opencode",
@@ -100,12 +102,16 @@ fn identify(args: &[String]) -> Option<Kind> {
         other => (0, other),
     };
     let kind = match name {
+        "agy" | "antigravity" => Kind::Antigravity,
         "claude" | "claude-code" => Kind::Claude,
         "codex" => Kind::Codex,
         "opencode" => Kind::OpenCode,
         "pi" => Kind::Pi,
         _ => return None,
     };
+    if kind == Kind::Antigravity && is_non_agent_antigravity(args, at) {
+        return None;
+    }
     if kind == Kind::Codex
         && args.iter().any(|a| {
             matches!(
@@ -129,6 +135,78 @@ fn opencode_command(args: &[String]) -> Option<&str> {
         match a.as_str() {
             "--log-level" | "--port" | "--hostname" | "--mdns-domain" | "--cors" | "-m"
             | "--model" | "-s" | "--session" | "--prompt" | "--agent" | "--replay-limit" => {
+                args.next();
+            }
+            a if a.starts_with('-') => {}
+            a => return Some(a),
+        }
+    }
+    None
+}
+
+const AGY_SUBCOMMANDS: [&str; 17] = [
+    "acp",
+    "agent",
+    "agents",
+    "changelog",
+    "conversations",
+    "help",
+    "install",
+    "login",
+    "logout",
+    "mcp",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "update",
+    "usage",
+];
+
+fn is_non_agent_antigravity(args: &[String], at: usize) -> bool {
+    let exe = args.get(at).map(String::as_str).unwrap_or_default();
+    if exe.contains(".app/Contents/") || exe.contains("/usr/share/antigravity/") {
+        return true;
+    }
+    let tail = &args[at + 1..];
+    if tail.iter().any(|a| {
+        a.starts_with("--type=")
+            || a.starts_with("--user-data-dir")
+            || matches!(
+                a.as_str(),
+                "--ms-enable-electron-run-as-node" | "--enable-crashpad"
+            )
+    }) {
+        return true;
+    }
+    agy_command(tail).is_some_and(|cmd| AGY_SUBCOMMANDS.contains(&cmd))
+}
+
+fn agy_command(args: &[String]) -> Option<&str> {
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--add-dir"
+            | "--agent"
+            | "--conversation"
+            | "-r"
+            | "--resume"
+            | "--effort"
+            | "-i"
+            | "--prompt-interactive"
+            | "--input-format"
+            | "--json-schema"
+            | "--log-file"
+            | "--mode"
+            | "--model"
+            | "--output-format"
+            | "-p"
+            | "--print"
+            | "--prompt"
+            | "--print-timeout"
+            | "--project"
+            | "--settings" => {
                 args.next();
             }
             a if a.starts_with('-') => {}
@@ -319,6 +397,40 @@ mod tests {
             Some(Kind::OpenCode)
         );
         assert_eq!(identify(&args("bun /opt/opencode/bin/opencode web")), None);
+        assert_eq!(identify(&args("agy")), Some(Kind::Antigravity));
+        assert_eq!(
+            identify(&args("/Users/me/.local/bin/agy --sandbox")),
+            Some(Kind::Antigravity)
+        );
+        assert_eq!(
+            identify(&args(
+                "/opt/homebrew/Caskroom/antigravity-cli/1.5.30/antigravity --mode plan"
+            )),
+            Some(Kind::Antigravity)
+        );
+        assert_eq!(
+            identify(&args("agy -p update the mcp config")),
+            Some(Kind::Antigravity)
+        );
+        assert_eq!(
+            identify(&args("agy --model flash -i login bug")),
+            Some(Kind::Antigravity)
+        );
+        assert_eq!(identify(&args("agy remote-control start")), None);
+        assert_eq!(identify(&args("agy acp")), None);
+        assert_eq!(identify(&args("agy mcp list")), None);
+        assert_eq!(identify(&args("agy usage --json")), None);
+        assert_eq!(
+            identify(&args(
+                "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+            )),
+            None
+        );
+        assert_eq!(
+            identify(&args("/usr/share/antigravity/antigravity --type=renderer")),
+            None
+        );
+        assert_eq!(identify(&args("/usr/share/antigravity/antigravity")), None);
         assert_eq!(
             identify(&args("/Applications/Claude.app/Contents/MacOS/Claude")),
             None

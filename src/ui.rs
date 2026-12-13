@@ -249,6 +249,7 @@ fn ellipsize(s: &str, width: usize) -> String {
 
 fn kind_color(kind: Kind) -> Color {
     match kind {
+        Kind::Antigravity => Color::Rgb(130, 184, 186),
         Kind::Claude => Color::Rgb(196, 146, 124),
         Kind::Codex => Color::Rgb(134, 162, 199),
         Kind::OpenCode => Color::Rgb(150, 182, 142),
@@ -339,14 +340,22 @@ mod tests {
                 7200,
             ),
             agent(Kind::OpenCode, Status::Idle, "/srv/cli", "Tidy flags", 60),
+            agent(
+                Kind::Antigravity,
+                Status::Working,
+                "/srv/app",
+                "Add caching",
+                30,
+            ),
         ];
         let out = render(100, Some(&agents));
         println!("{out}");
         assert!(out.contains("mast"));
         assert!(!out.contains("───"));
-        assert!(out.contains("1 needs you  ·  1 working  ·  2 idle"));
+        assert!(out.contains("1 needs you  ·  2 working  ·  2 idle"));
         assert!(out.contains("claude    fix-auth"));
         assert!(out.contains("opencode  Tidy flags"));
+        assert!(out.contains("agy       Add caching"));
         assert!(!out.contains("/srv/api"));
         assert!(out.contains("2h"));
 
