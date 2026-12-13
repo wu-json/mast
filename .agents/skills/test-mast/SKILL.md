@@ -1,6 +1,6 @@
 ---
 name: test-mast
-description: How to test mast — unit/render tests, plus driving real claude, codex, opencode and pi sessions in a pseudo-terminal to verify mast detects their idle, working and needs-you states. Use after changing process discovery, state detection, or the TUI.
+description: How to test mast — unit/render tests, plus driving real agy, claude, codex, opencode and pi sessions in a pseudo-terminal to verify mast detects their idle, working and needs-you states. Use after changing process discovery, state detection, or the TUI.
 ---
 
 # Testing mast
@@ -40,6 +40,10 @@ a prompt, and prints the matching `mast --once` row every 5 seconds:
 
 ```sh
 cargo build
+python3 scripts/agent_pty.py --keys '\r' -- agy                    # accept the folder trust dialog
+python3 scripts/agent_pty.py --keys '\r' \
+  --prompt "run the shell command: touch /tmp/mast-perm-test" \
+  -- agy --mode accept-edits                                        # exercise "needs you"
 python3 scripts/agent_pty.py -- codex
 python3 scripts/agent_pty.py -- pi
 python3 scripts/agent_pty.py -- opencode -m opencode/big-pickle      # free model, no login
@@ -61,10 +65,10 @@ run looks wrong; it shows trust dialogs, login prompts, or errors).
 Notes:
 
 - Each run sends a real prompt and costs a small request on that agent's account.
-- The script strips `CLAUDECODE`, `CLAUDE_CODE_*`, `CODEX_THREAD*` and `HERDR_*`
-  from the child env. A claude started inside another claude otherwise counts
-  as a nested session, never writes `~/.claude/sessions/<pid>.json`, and shows
-  as `unknown`.
+- The script strips `AGY_*`, `ANTIGRAVITY_*`, `CLAUDECODE`, `CLAUDE_CODE_*`,
+  `CODEX_THREAD*` and `HERDR_*` from the child env. A claude started inside
+  another claude otherwise counts as a nested session, never writes
+  `~/.claude/sessions/<pid>.json`, and shows as `unknown`.
 - The agent is killed when the script exits; nothing is left running.
 - Codex and opencode have no on-disk signal for approval prompts, so they
   only report `working` / `idle`. opencode keeps pending permissions in memory.
@@ -73,6 +77,7 @@ Notes:
 
 | agent  | source | states |
 | ------ | ------ | ------ |
+| agy    | active conversation from open `~/.gemini/antigravity-cli/presence/<id>.lock` (fallback `conversations/<id>.db`), status/title from `conversation_summaries.db`, and pending approval check (`steps.status = 9`) in `conversations/<id>.db` via `sqlite3 -readonly -json` | working / needs you / idle |
 | claude | `~/.claude/sessions/<pid>.json` `status`: `busy` / `waiting` / `idle`; title from the last `custom-title` or `ai-title` entry in `~/.claude/projects/<cwd>/<sessionId>.jsonl` | working / needs you / idle |
 | codex  | latest `task_started` vs `task_complete` / `turn_aborted` in the rollout under `~/.codex/sessions/` | working / idle |
 | opencode | last root `session` for the cwd in `~/.local/share/opencode/opencode.db`, read with `sqlite3 -readonly -json`; its last `message` is in flight if it's a user message, has no `time.completed`, or finished with `tool-calls` | working / idle |

@@ -44,7 +44,7 @@ def main() -> int:
     pid, fd = pty.fork()
     if pid == 0:
         for key in list(os.environ):
-            if key.startswith(("CLAUDECODE", "CLAUDE_CODE_", "CODEX_THREAD", "HERDR_")):
+            if key.startswith(("AGY_", "ANTIGRAVITY_", "CLAUDECODE", "CLAUDE_CODE_", "CODEX_THREAD", "HERDR_")):
                 del os.environ[key]
         os.chdir(cwd)
         os.execvp(args.agent[0], args.agent)
